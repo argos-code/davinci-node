@@ -40,6 +40,12 @@ type Sequencer struct {
 	// If this time elapses, the batch will be processed even if not full.
 	batchTimeWindow time.Duration
 
+	// censusProofValidator is called once per ballot before state-transition
+	// processing begins. Return a non-nil error to exclude the ballot from the
+	// current batch and re-enqueue it for a later retry. When nil, no
+	// per-ballot pre-validation is performed and the batch is forwarded as-is.
+	censusProofValidator func(processID types.ProcessID, ballot *storage.AggregatorBallot) error
+
 	// Worker mode fields
 	sequencerURL    string         // URL of sequencer node (empty for sequencer mode)
 	sequencerUUID   string         // UUID of sequencer node (empty for sequencer mode)
@@ -74,6 +80,7 @@ func New(stg *storage.Storage, resolver web3.ProcessContractsResolver, batchTime
 		batchTimeWindow:   batchTimeWindow,
 		processIDs:        NewProcessIDMap(),
 	}
+	s.censusProofValidator = s.defaultCensusProofValidator
 	// Load the internal circuits
 	if err := s.loadInternalCircuitArtifacts(); err != nil {
 		return nil, fmt.Errorf("failed to load internal circuit artifacts: %w", err)

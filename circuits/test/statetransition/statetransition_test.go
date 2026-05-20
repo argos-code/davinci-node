@@ -37,11 +37,13 @@ import (
 	"github.com/vocdoni/davinci-node/util"
 )
 
+const testTimeFormat = "15:04:05"
+
 const falseString = "false"
 
 func TestMain(m *testing.M) {
 	// enable log to see nbConstraints
-	logger.Set(zerolog.New(zerolog.ConsoleWriter{Out: os.Stdout, TimeFormat: "15:04:05"}).With().Timestamp().Logger())
+	logger.Set(zerolog.New(zerolog.ConsoleWriter{Out: os.Stdout, TimeFormat: testTimeFormat}).With().Timestamp().Logger())
 	m.Run()
 }
 
@@ -50,7 +52,7 @@ func testCircuitCompile(t *testing.T, c frontend.Circuit) {
 		t.Skip("skipping circuit tests...")
 	}
 	// enable log to see nbConstraints
-	logger.Set(zerolog.New(zerolog.ConsoleWriter{Out: os.Stdout, TimeFormat: "15:04:05"}).With().Timestamp().Logger())
+	logger.Set(zerolog.New(zerolog.ConsoleWriter{Out: os.Stdout, TimeFormat: testTimeFormat}).With().Timestamp().Logger())
 	if _, err := frontend.Compile(params.StateTransitionCurve.ScalarField(), r1cs.NewBuilder, c); err != nil {
 		panic(err)
 	}
@@ -65,11 +67,12 @@ func testCircuitProve(t *testing.T, circuit, assignment frontend.Circuit) {
 		circuit,
 		test.WithValidAssignment(assignment),
 		test.WithCurves(params.StateTransitionCurve),
-		test.WithBackends(backend.GROTH16))
+		test.WithBackends(backend.GROTH16),
+	)
 }
 
 func TestStateTransitionCircuit(t *testing.T) {
-	logger.Set(zerolog.New(zerolog.ConsoleWriter{Out: os.Stdout, TimeFormat: "15:04:05"}).With().Timestamp().Logger())
+	logger.Set(zerolog.New(zerolog.ConsoleWriter{Out: os.Stdout, TimeFormat: testTimeFormat}).With().Timestamp().Logger())
 	if os.Getenv("RUN_CIRCUIT_TESTS") == "" || os.Getenv("RUN_CIRCUIT_TESTS") == falseString {
 		t.Skip("skipping circuit tests...")
 	}
@@ -87,7 +90,7 @@ func TestStateTransitionCircuit(t *testing.T) {
 }
 
 func TestStateTransitionFullProvingCircuit(t *testing.T) {
-	logger.Set(zerolog.New(zerolog.ConsoleWriter{Out: os.Stdout, TimeFormat: "15:04:05"}).With().Timestamp().Logger())
+	logger.Set(zerolog.New(zerolog.ConsoleWriter{Out: os.Stdout, TimeFormat: testTimeFormat}).With().Timestamp().Logger())
 	if os.Getenv("RUN_CIRCUIT_TESTS") == "" || os.Getenv("RUN_CIRCUIT_TESTS") == falseString {
 		t.Skip("skipping circuit tests...")
 	}
@@ -594,7 +597,8 @@ func debugLog(t *testing.T, assignment *statetransition.StateTransitionCircuit) 
 			"Ballot": assignment.VotesProofs.Ballot[i],
 			"VoteID": assignment.VotesProofs.VoteIDs[i],
 		} {
-			t.Log(name, i, "transitioned", "(root", util.PrettyHex(mt.OldRoot), "->", util.PrettyHex(mt.NewRoot), ")",
+			t.Log(
+				name, i, "transitioned", "(root", util.PrettyHex(mt.OldRoot), "->", util.PrettyHex(mt.NewRoot), ")",
 				"value", util.PrettyHex(mt.OldLeafHash), "->", util.PrettyHex(mt.NewLeafHash),
 			)
 		}
@@ -603,7 +607,8 @@ func debugLog(t *testing.T, assignment *statetransition.StateTransitionCircuit) 
 	for name, mt := range map[string]merkleproof.MerkleTransition{
 		"Results": assignment.ResultsProofs.Results,
 	} {
-		t.Log(name, "transitioned", "(root", util.PrettyHex(mt.OldRoot), "->", util.PrettyHex(mt.NewRoot), ")",
+		t.Log(
+			name, "transitioned", "(root", util.PrettyHex(mt.OldRoot), "->", util.PrettyHex(mt.NewRoot), ")",
 			"value", util.PrettyHex(mt.OldLeafHash), "->", util.PrettyHex(mt.NewLeafHash),
 		)
 	}
