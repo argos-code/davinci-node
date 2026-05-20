@@ -41,6 +41,29 @@ const (
 	foundTxErrMessage = "transaction type not supported"
 )
 
+const (
+	// connectMaxRetries is the number of times to retry a failed connection
+	// to a web3 provider before giving up.
+	connectMaxRetries = 3
+	// connectRetryBaseDelay is the initial delay between connection retries;
+	// subsequent delays double each time (exponential backoff).
+	connectRetryBaseDelay = time.Second
+)
+
+// connectSleepFn is the sleep function used between retry attempts.
+// Replaced with a no-op in tests to avoid wall-clock waits.
+var connectSleepFn = time.Sleep
+
+// connectDialFn is the dial function used to establish an RPC connection.
+// Replaced in tests to simulate dial failures without a real server.
+var connectDialFn = func(ctx context.Context, uri string, httpClient *http.Client) (*ethclient.Client, error) {
+	rpcClient, err := gethrpc.DialOptions(ctx, uri, gethrpc.WithHTTPClient(httpClient))
+	if err != nil {
+		return nil, err
+	}
+	return ethclient.NewClient(rpcClient), nil
+}
+
 var dumpRPCBodies = os.Getenv("DAVINCI_LOG_DUMPRPC") == "true"
 
 // notFoundTxRgx is a regular expression to match the error message when a
@@ -235,21 +258,31 @@ func (nm *Web3Pool) NetworkInfoByChainID(chainID uint64) *Web3Endpoint {
 	return nil
 }
 
-// connectNodeEthereumAPI method returns a new *ethclient.Client instance for the URI provided.
-// It retries to connect to the web3 provider if it fails, up to the
-// DefaultMaxWeb3ClientRetries times.
-func connectNodeEthereumAPI(ctx context.Context, uri string) (client *ethclient.Client, err error) {
+// connectNodeEthereumAPI returns a new *ethclient.Client for the URI provided.
+// On failure it retries up to connectMaxRetries times with exponential backoff
+// starting at connectRetryBaseDelay, logging each retry attempt.
+func connectNodeEthereumAPI(ctx context.Context, uri string) (*ethclient.Client, error) {
 	httpClient := &http.Client{
 		Transport: debuggableTransport{rt: http.DefaultTransport},
 	}
-	for range DefaultMaxWeb3ClientRetries {
-		rpcClient, err := gethrpc.DialOptions(ctx, uri, gethrpc.WithHTTPClient(httpClient))
-		if err != nil {
-			continue
+	var lastErr error
+	for attempt := range connectMaxRetries + 1 {
+		client, err := connectDialFn(ctx, uri, httpClient)
+		if err == nil {
+			return client, nil
 		}
-		return ethclient.NewClient(rpcClient), nil
+		lastErr = err
+		if attempt < connectMaxRetries {
+			delay := connectRetryBaseDelay << attempt
+			log.Warnw("failed to connect to RPC endpoint, retrying",
+				"uri", uri,
+				"attempt", attempt+1,
+				"maxRetries", connectMaxRetries,
+				"retryDelay", delay)
+			connectSleepFn(delay)
+		}
 	}
-	return nil, fmt.Errorf("error dialing web3 provider uri '%s': %w", uri, err)
+	return nil, fmt.Errorf("error dialing web3 provider uri '%s': %w", uri, lastErr)
 }
 
 // isArchiveNode method returns true if the web3 client is an archive node. To
