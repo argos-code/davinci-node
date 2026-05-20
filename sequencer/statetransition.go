@@ -72,6 +72,55 @@ func (s *Sequencer) processPendingTransitions() {
 			return true // Continue to next process ID
 		}
 
+		// Pre-validate census proofs per ballot. Ballots that fail are
+		// re-enqueued individually so that the remaining valid ballots can
+		// proceed without being penalised for one bad address.
+		if s.censusProofValidator != nil {
+			valid := make([]*storage.AggregatorBallot, 0, len(batch.Ballots))
+			for _, b := range batch.Ballots {
+				if err := s.censusProofValidator(processID, b); err != nil {
+					log.Warnw("census proof pre-validation failed, re-enqueueing ballot",
+						"processID", processID.String(),
+						"voteID", b.VoteID.String(),
+						"error", err)
+					retry := &storage.AggregatorBallotBatch{
+						ProcessID: processID,
+						Proof:     batch.Proof,
+						Ballots:   []*storage.AggregatorBallot{b},
+					}
+					if pushErr := s.stg.PushAggregatorBatch(retry); pushErr != nil {
+						log.Warnw("failed to re-enqueue ballot after census pre-validation failure",
+							"voteID", b.VoteID.String(),
+							"error", pushErr)
+					}
+					continue
+				}
+				valid = append(valid, b)
+			}
+			if len(valid) == 0 {
+				// All ballots failed pre-validation and were re-enqueued; mark
+				// the original batch done so no vote is set to ERROR status.
+				if err := s.stg.MarkAggregatorBatchDone(batchID); err != nil {
+					log.Errorw(err, "failed to mark all-failed batch as done")
+				}
+				return true
+			}
+			batch.Ballots = valid
+		}
+
+		// When a census proof validator ran, downstream pipeline errors must not
+		// permanently error votes that already passed pre-validation or were
+		// individually re-enqueued. Use MarkAggregatorBatchDone (no status
+		// change) in that case; otherwise fall back to markAggregatorBatchFailed.
+		markBatch := s.markAggregatorBatchFailed
+		if s.censusProofValidator != nil {
+			markBatch = func(id []byte) {
+				if err := s.stg.MarkAggregatorBatchDone(id); err != nil {
+					log.Errorw(err, "failed to mark batch as done after pipeline error")
+				}
+			}
+		}
+
 		// Lock the processor to avoid concurrent workloads
 		s.workInProgressLock.Lock()
 		defer s.workInProgressLock.Unlock()
@@ -81,11 +130,12 @@ func (s *Sequencer) processPendingTransitions() {
 		processState, err := s.currentProcessState(processID)
 		if err != nil {
 			log.Errorw(err, "failed to load process state")
-			s.markAggregatorBatchFailed(batchID)
+			markBatch(batchID)
 			return true // Continue to next process ID
 		}
 
-		log.Debugw("state transition ready for processing",
+		log.Debugw(
+			"state transition ready for processing",
 			"processID", batch.ProcessID.String(),
 			"ballotCount", len(batch.Ballots),
 		)
@@ -94,7 +144,7 @@ func (s *Sequencer) processPendingTransitions() {
 		reencryptedVotes, kSeed, err := s.reencryptVotes(batch.ProcessID, batch.Ballots)
 		if err != nil {
 			log.Errorw(err, "failed to reencrypt votes")
-			s.markAggregatorBatchFailed(batchID)
+			markBatch(batchID)
 			return true // Continue to next process ID
 		}
 
@@ -106,7 +156,7 @@ func (s *Sequencer) processPendingTransitions() {
 		censusRoot, circuitCensusProofs, err := s.processCensusProofs(batch.ProcessID, reencryptedVotes, censusProofs)
 		if err != nil {
 			log.Errorw(err, "failed to get census proofs")
-			s.markAggregatorBatchFailed(batchID)
+			markBatch(batchID)
 			return true // Continue to next process ID
 		}
 
@@ -118,10 +168,11 @@ func (s *Sequencer) processPendingTransitions() {
 			*circuitCensusProofs,
 			reencryptedVotes,
 			kSeed,
-			batch.Proof)
+			batch.Proof,
+		)
 		if err != nil {
 			log.Errorw(err, "failed to process state transition batch")
-			s.markAggregatorBatchFailed(batchID)
+			markBatch(batchID)
 			return true // Continue to next process ID
 		}
 
@@ -134,14 +185,15 @@ func (s *Sequencer) processPendingTransitions() {
 				"rootAfter", stateBatch.RootHashAfter().String(),
 				"processID", processID.String(),
 				"voteCount", len(reencryptedVotes))
-			s.markAggregatorBatchFailed(batchID)
+			markBatch(batchID)
 			return true // Continue to next process ID
 		}
 
 		// Get blob sidecar and hash
 		blobSidecar := stateBatch.BlobEvalData().TxSidecar()
 
-		log.InfoTime("state transition proof generated", startTime,
+		log.InfoTime(
+			"state transition proof generated", startTime,
 			"processID", processID.String(),
 			"rootHashBefore", stateBatch.RootHashBefore().String(),
 			"rootHashAfter", stateBatch.RootHashAfter().String(),
@@ -231,7 +283,8 @@ func (s *Sequencer) processStateTransitionBatch(
 		return nil, nil, fmt.Errorf("failed to generate assignment: %w", err)
 	}
 	defer batch.Discard()
-	log.DebugTime("state transition assignment ready for proof generation", startTime,
+	log.DebugTime(
+		"state transition assignment ready for proof generation", startTime,
 		"processID", processState.ProcessID(),
 		"votersCount", assignment.VotersCount,
 		"overwrittenVotesCount", assignment.OverwrittenVotesCount,
@@ -263,7 +316,8 @@ func (s *Sequencer) logStateTransitionDebugInfo(
 ) {
 	log.Errorw(err, "STATE TRANSITION CONSTRAINT ERROR - DEBUG INFO")
 	if assignment != nil {
-		log.Infow("constraint error details",
+		log.Infow(
+			"constraint error details",
 			"processID", processState.ProcessID().String(),
 			"rootHashBefore", assignment.RootHashBefore,
 			"rootHashAfter", assignment.RootHashAfter,
@@ -281,7 +335,8 @@ func (s *Sequencer) logStateTransitionDebugInfo(
 
 	// Log vote details
 	for i, v := range votes {
-		log.Infow("vote details",
+		log.Infow(
+			"vote details",
 			"index", i,
 			"voteID", v.VoteID.String(),
 			"address", types.HexBytes(v.Address.Bytes()),
@@ -436,4 +491,42 @@ func (s *Sequencer) processCensusProofs(
 		MerkleProofs: merkleProofs,
 		CSPProofs:    cspProofs,
 	}, nil
+}
+
+// defaultCensusProofValidator checks whether a single ballot's address is
+// present in the census before the batch is submitted to the state-transition
+// pipeline. For Merkle-tree census origins it performs a proof-generation dry
+// run against the locally-held census tree. For CSP census origins it verifies
+// that the ballot already carries a non-nil CSP proof. Unsupported census
+// origins are treated as valid (the failure will surface later in
+// processCensusProofs).
+func (s *Sequencer) defaultCensusProofValidator(processID types.ProcessID, ballot *storage.AggregatorBallot) error {
+	process, err := s.stg.Process(processID)
+	if err != nil {
+		return fmt.Errorf("load process: %w", err)
+	}
+	switch {
+	case process.Census.CensusOrigin.IsMerkleTree():
+		var chainID uint64
+		if process.Census.CensusOrigin == types.CensusOriginMerkleTreeOnchainDynamicV1 {
+			contracts, err := s.contractsForProcess(processID)
+			if err != nil {
+				return fmt.Errorf("resolve contracts: %w", err)
+			}
+			chainID = contracts.ChainID
+		}
+		censusRef, err := s.stg.LoadCensus(chainID, process.Census)
+		if err != nil {
+			return fmt.Errorf("load census: %w", err)
+		}
+		addr := common.BigToAddress(ballot.Address)
+		if _, err := censusRef.Tree().GenerateProof(addr); err != nil {
+			return fmt.Errorf("address %s not in census tree: %w", addr.Hex(), err)
+		}
+	case process.Census.CensusOrigin.IsCSP():
+		if ballot.CensusProof == nil {
+			return fmt.Errorf("missing CSP proof for address %s", common.BigToAddress(ballot.Address).Hex())
+		}
+	}
+	return nil
 }
