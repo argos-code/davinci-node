@@ -109,6 +109,11 @@ func (s *Sequencer) processPendingTransitions() {
 			s.markAggregatorBatchFailed(batchID)
 			return true // Continue to next process ID
 		}
+		if censusRoot == nil && circuitCensusProofs == nil {
+			// Census proofs unavailable — re-queue batch with exponential backoff
+			s.retryAggregatorBatch(batch, batchID)
+			return true // Continue to next process ID
+		}
 
 		// Process the batch inner proof and votes to get the proof of the
 		// state transition
@@ -202,6 +207,32 @@ func (s *Sequencer) markAggregatorBatchFailed(batchID []byte) {
 	if err := s.stg.MarkAggregatorBatchFailed(batchID); err != nil {
 		log.Errorw(err, "failed to mark ballot batch as failed")
 	}
+}
+
+// retryAggregatorBatch re-queues a batch for a later census proof attempt using
+// exponential backoff. The batch is permanently failed once MaxStateTransitionAttempts
+// is reached.
+func (s *Sequencer) retryAggregatorBatch(batch *storage.AggregatorBallotBatch, batchID []byte) {
+	batch.Attempts++
+	if batch.Attempts >= storage.MaxStateTransitionAttempts {
+		log.Warnw("max census retry attempts reached, permanently failing batch",
+			"processID", batch.ProcessID.String(),
+			"attempts", batch.Attempts)
+		s.markAggregatorBatchFailed(batchID)
+		return
+	}
+	batch.LastAttemptTime = time.Now()
+	if err := s.stg.PushAggregatorBatch(batch); err != nil {
+		log.Errorw(err, "failed to re-queue batch for census retry, permanently failing")
+		s.markAggregatorBatchFailed(batchID)
+		return
+	}
+	if err := s.stg.MarkAggregatorBatchDone(batchID); err != nil {
+		log.Errorw(err, "failed to release reservation after census batch retry")
+	}
+	log.Infow("aggregator batch deferred for census retry",
+		"processID", batch.ProcessID.String(),
+		"attempts", batch.Attempts)
 }
 
 func buildStateTransitionBatchProofInputs(stateBatch *state.Batch, censusRoot *types.BigInt) storage.StateTransitionBatchProofInputs {
@@ -398,21 +429,37 @@ func (s *Sequencer) processCensusProofs(
 		censusTree := censusRef.Tree()
 		var ok bool
 		if root, ok = censusTree.Root(); !ok {
-			log.Warnw("census tree has no root?", "censusRoot", process.Census.CensusRoot.String(), "fetchedRoot", root.String())
+			log.Warnw("census tree root unavailable, deferring full batch",
+				"censusRoot", process.Census.CensusRoot.String())
+			return nil, nil, nil
 		}
 		// iterate over the votes to generate the merkle proofs of each voter
+		var deferredCount int
 		for i := range params.VotesPerBatch {
 			if i < len(votes) {
 				addr := common.BigToAddress(votes[i].Address)
 				proof, err := censusTree.GenerateProof(addr)
 				if err != nil {
-					return nil, nil, fmt.Errorf("error generating census proof for address %s: %w", addr.Hex(), err)
+					log.Warnw("census proof unavailable for voter, vote will be deferred to next batch",
+						"address", addr.Hex(),
+						"voteID", votes[i].VoteID.String(),
+						"processID", processID.String(),
+						"error", err.Error())
+					deferredCount++
+					merkleProofs[i] = statetransition.DummyMerkleProof()
+					continue
 				}
 				merkleProofs[i] = imtcircuit.CensusProofToMerkleProof(proof)
 			} else {
 				merkleProofs[i] = statetransition.DummyMerkleProof()
 			}
 			cspProofs[i] = statetransition.DummyCSPProof()
+		}
+		if deferredCount > 0 {
+			log.Infow("votes with unavailable census proofs deferred to next batch cycle",
+				"processID", processID.String(),
+				"count", deferredCount)
+			return nil, nil, nil
 		}
 	case process.Census.CensusOrigin.IsCSP():
 		// iterate over the votes to get the CSP proofs

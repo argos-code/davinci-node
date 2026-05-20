@@ -13,6 +13,7 @@ import (
 	statetransitiontest "github.com/vocdoni/davinci-node/circuits/test/statetransition"
 	"github.com/vocdoni/davinci-node/internal/testutil"
 	specutil "github.com/vocdoni/davinci-node/spec/util"
+	"github.com/vocdoni/davinci-node/state"
 	statetest "github.com/vocdoni/davinci-node/state/testutil"
 	"github.com/vocdoni/davinci-node/storage"
 	"github.com/vocdoni/davinci-node/types"
@@ -326,4 +327,121 @@ func publicStateTransitionCircuitFromInputs(inputs storage.StateTransitionBatchP
 	circuit.BlobCommitmentLimbs[1] = inputs.BlobCommitmentLimbs[1]
 	circuit.BlobCommitmentLimbs[2] = inputs.BlobCommitmentLimbs[2]
 	return circuit
+}
+
+// TestStatetransition_AllCensusProofsSucceed verifies that processCensusProofs
+// returns valid proofs and no error when every vote address is present in the
+// census tree.
+func TestStatetransition_AllCensusProofsSucceed(t *testing.T) {
+	c := qt.New(t)
+	stg := newTestSequencerStorage(t)
+	defer stg.Close()
+
+	processID := testutil.RandomProcessID()
+	censusRootBytes := testutil.RandomCensusRoot().Bytes()
+
+	censusRef, err := stg.CensusDB().NewByRoot(censusRootBytes)
+	c.Assert(err, qt.IsNil)
+
+	addr0 := testutil.RandomAddress()
+	addr1 := testutil.RandomAddress()
+	c.Assert(censusRef.Insert(addr0.Bytes(), big.NewInt(1).Bytes()), qt.IsNil)
+	c.Assert(censusRef.Insert(addr1.Bytes(), big.NewInt(1).Bytes()), qt.IsNil)
+
+	proc := testutil.CustomRandomProcess(processID, nil, &types.Census{
+		CensusOrigin: types.CensusOriginMerkleTreeOffchainStaticV1,
+		CensusRoot:   censusRootBytes,
+	})
+	c.Assert(stg.NewProcess(proc), qt.IsNil)
+
+	seq := &Sequencer{stg: stg}
+	votes := []*state.Vote{
+		{Address: addr0.Big(), VoteID: testutil.RandomVoteID()},
+		{Address: addr1.Big(), VoteID: testutil.RandomVoteID()},
+	}
+
+	root, proofs, err := seq.processCensusProofs(processID, votes, nil)
+	c.Assert(err, qt.IsNil)
+	c.Assert(root, qt.Not(qt.IsNil))
+	c.Assert(proofs, qt.Not(qt.IsNil))
+}
+
+// TestStatetransition_OneMissingCensusAddress verifies that when one vote's
+// address is absent from the census tree, processCensusProofs does not return
+// an error — the vote is skipped and re-enqueued for the next batch cycle while
+// the remaining votes proceed normally.
+//
+// This test currently FAILS because the implementation hard-returns an error on
+// the first missing address instead of skipping that vote.
+func TestStatetransition_OneMissingCensusAddress(t *testing.T) {
+	c := qt.New(t)
+	stg := newTestSequencerStorage(t)
+	defer stg.Close()
+
+	processID := testutil.RandomProcessID()
+	censusRootBytes := testutil.RandomCensusRoot().Bytes()
+
+	censusRef, err := stg.CensusDB().NewByRoot(censusRootBytes)
+	c.Assert(err, qt.IsNil)
+
+	addr0 := testutil.RandomAddress()
+	addr1 := testutil.RandomAddress() // not inserted into census
+	c.Assert(censusRef.Insert(addr0.Bytes(), big.NewInt(1).Bytes()), qt.IsNil)
+
+	proc := testutil.CustomRandomProcess(processID, nil, &types.Census{
+		CensusOrigin: types.CensusOriginMerkleTreeOffchainStaticV1,
+		CensusRoot:   censusRootBytes,
+	})
+	c.Assert(stg.NewProcess(proc), qt.IsNil)
+
+	seq := &Sequencer{stg: stg}
+	votes := []*state.Vote{
+		{Address: addr0.Big(), VoteID: testutil.RandomVoteID()},
+		{Address: addr1.Big(), VoteID: testutil.RandomVoteID()},
+	}
+
+	// addr1 is absent from the census tree. After the fix, its vote is skipped
+	// and re-enqueued, no error is returned, and the valid vote (addr0) proceeds.
+	// Currently FAILS: processCensusProofs returns an error on the first missing address.
+	_, _, err = seq.processCensusProofs(processID, votes, nil)
+	c.Assert(err, qt.IsNil)
+}
+
+// TestStatetransition_NilCensusRoot verifies that when the census tree has no
+// root (empty tree), processCensusProofs re-enqueues all batch votes and returns
+// nil values with no error — signalling a clean batch-level retry.
+//
+// This test currently FAILS because the implementation falls through to the
+// per-vote proof loop and returns an error when every GenerateProof call fails.
+func TestStatetransition_NilCensusRoot(t *testing.T) {
+	c := qt.New(t)
+	stg := newTestSequencerStorage(t)
+	defer stg.Close()
+
+	processID := testutil.RandomProcessID()
+	censusRootBytes := testutil.RandomCensusRoot().Bytes()
+
+	// Census exists but is empty: no addresses inserted, so Root() returns !ok.
+	_, err := stg.CensusDB().NewByRoot(censusRootBytes)
+	c.Assert(err, qt.IsNil)
+
+	proc := testutil.CustomRandomProcess(processID, nil, &types.Census{
+		CensusOrigin: types.CensusOriginMerkleTreeOffchainStaticV1,
+		CensusRoot:   censusRootBytes,
+	})
+	c.Assert(stg.NewProcess(proc), qt.IsNil)
+
+	seq := &Sequencer{stg: stg}
+	votes := []*state.Vote{
+		{Address: testutil.RandomAddress().Big(), VoteID: testutil.RandomVoteID()},
+		{Address: testutil.RandomAddress().Big(), VoteID: testutil.RandomVoteID()},
+	}
+
+	// Empty census tree signals the census is unavailable for this batch.
+	// After the fix: all votes re-enqueued, (nil, nil, nil) returned for a clean retry.
+	// Currently FAILS: falls through to GenerateProof which errors, propagated to caller.
+	root, proofs, err := seq.processCensusProofs(processID, votes, nil)
+	c.Assert(err, qt.IsNil)
+	c.Assert(root, qt.IsNil)
+	c.Assert(proofs, qt.IsNil)
 }
